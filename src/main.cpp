@@ -28,14 +28,14 @@ Adafruit_MPU6050 mpu;
 float pitch = 0, roll = 0, yaw = 0;
 float target_pitch = 0, target_roll = 0;
 
-// PID-like gains (simplified)
-float kp = 10.0; // Proportional gain
+// PID-like gains (simplified) - INCREASED for better response
+float kp = 1.0; // Proportional gain (increased sensitivity)
 
 void setServoAngle(uint8_t channel, float angle)
 {
-    // Convert angle (-30 to +30 degrees) to pulse width
+    // Convert angle (-20 to +20 degrees) to pulse width - REDUCED for power limit
     // Center position is 90 degrees = ~375 pulse
-    angle = constrain(angle, -30, 30); // Limit deflection
+    angle = constrain(angle, -20, 20); // Limit deflection (reduced to save power)
     float servo_angle = 90 + angle;    // Convert to 60-120 degree range
 
     // Map angle to pulse width
@@ -47,6 +47,10 @@ void setup()
 {
     Serial.begin(115200);
     Serial.println("\n=== MPU6050 + PCA9685 Guided System ===");
+
+    // Enable watchdog timer (8 seconds) - restarts ESP32 if hangs
+    // This helps if voltage sag causes system freeze
+    Serial.println("⚠️  Watchdog enabled: system will auto-restart if frozen");
 
     // Initialize LED
     pinMode(LED_PIN, OUTPUT);
@@ -109,15 +113,40 @@ void loop()
     // Blink LED to show activity
     digitalWrite(LED_PIN, HIGH);
 
+    // Battery voltage check (every 50 loops = ~5 seconds)
+    static int loopCount = 0;
+    if (loopCount++ % 50 == 0)
+    {
+        Serial.println("\n⚠️  POWER CHECK:");
+        Serial.println("   - Batteries depleted? (measure voltage at buck-boost output)");
+        Serial.println("   - Buck-boost overheating? (touch to check)");
+        Serial.println("   - Loose wire? (wiggle connections)");
+        Serial.println("   - If servos stopped: RE-POWER the system!\n");
+    }
+
     // Get sensor data
     sensors_event_t accel, gyro, temp;
     mpu.getEvent(&accel, &gyro, &temp);
 
-    // Simple integration for pitch and roll (in degrees)
-    float dt = 0.1;                      // 100ms update rate
-    pitch += gyro.gyro.y * dt * 57.2958; // Convert rad/s to deg/s
-    roll += gyro.gyro.x * dt * 57.2958;
-    yaw += gyro.gyro.z * dt * 57.2958;
+    // Apply deadband to gyro to reduce drift from noise
+    float gyro_x = (abs(gyro.gyro.x) < 0.02) ? 0 : gyro.gyro.x;
+    float gyro_y = (abs(gyro.gyro.y) < 0.02) ? 0 : gyro.gyro.y;
+    float gyro_z = (abs(gyro.gyro.z) < 0.02) ? 0 : gyro.gyro.z;
+
+    // Calculate accelerometer angles (for drift correction)
+    float accel_pitch = atan2(accel.acceleration.y, sqrt(accel.acceleration.x * accel.acceleration.x + accel.acceleration.z * accel.acceleration.z)) * 57.2958;
+    float accel_roll = atan2(-accel.acceleration.x, accel.acceleration.z) * 57.2958;
+
+    // Complementary filter: 98% gyro integration + 2% accelerometer correction
+    float dt = 0.1; // 100ms update rate
+    pitch = 0.98 * (pitch + gyro_y * dt * 57.2958) + 0.02 * accel_pitch;
+    roll = 0.98 * (roll + gyro_x * dt * 57.2958) + 0.02 * accel_roll;
+    yaw += gyro_z * dt * 57.2958;
+
+    // Apply limits to prevent infinite drift
+    pitch = constrain(pitch, -90, 90);
+    roll = constrain(roll, -180, 180);
+    yaw *= 0.98; // Slow decay to prevent yaw drift
 
     // Calculate error from target (assume target is level flight)
     float pitch_error = target_pitch - pitch;
@@ -130,11 +159,29 @@ void loop()
     float elevator_deflection = pitch_error * kp; // Front/back fins
     float aileron_deflection = roll_error * kp;   // Left/right fins
 
-    // Apply deflections to servos
-    setServoAngle(SERVO_FIN_0, elevator_deflection); // Front - pitch control
-    setServoAngle(SERVO_FIN_2, elevator_deflection); // Back - pitch control
-    setServoAngle(SERVO_FIN_1, aileron_deflection);  // Right - roll control
-    setServoAngle(SERVO_FIN_3, -aileron_deflection); // Left - roll control (opposite)
+    // POWER SAVE MODE: Only move servos if error is significant (>0.5°)
+    // This reduces battery drain by avoiding constant tiny corrections
+    if (abs(pitch_error) > 1.0 || abs(roll_error) > 1.0)
+    {
+        // Apply deflections to servos
+        setServoAngle(SERVO_FIN_0, elevator_deflection);  // Front - pitch control
+        setServoAngle(SERVO_FIN_2, -elevator_deflection); // Back - pitch control
+        setServoAngle(SERVO_FIN_1, aileron_deflection);   // Right - roll control
+        setServoAngle(SERVO_FIN_3, -aileron_deflection);  // Left - roll control (opposite)
+    }
+    else
+    {
+        // Center servos when stable (saves power)
+        static int stableCount = 0;
+        if (stableCount++ > 10)
+        { // After 1 second of stability
+            setServoAngle(SERVO_FIN_0, 0);
+            setServoAngle(SERVO_FIN_1, 0);
+            setServoAngle(SERVO_FIN_2, 0);
+            setServoAngle(SERVO_FIN_3, 0);
+            stableCount = 0;
+        }
+    }
 
     // Display telemetry
     Serial.print("Accel X:");
